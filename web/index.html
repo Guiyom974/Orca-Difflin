@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en" data-lens="orca" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Orca Difflin</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/vendor/xterm.css" />
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/js/app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to main content</a>
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 10c2-6 9-8 12-3-2 0-3 1-3 3 0 3-4 4-6 3l-1 2-1-3c-1 0-1-1-1-2z" /></svg>
+        <h1 class="brand-name">Orca Difflin</h1>
+        <span class="project" id="project-name"></span>
+      </div>
+      <div class="lens-switch" role="radiogroup" aria-label="View">
+        <button type="button" role="radio" data-mode="orca" aria-checked="true">Orca</button>
+        <button type="button" role="radio" data-mode="difflin" aria-checked="false">Difflin</button>
+      </div>
+      <div class="top-actions">
+        <button type="button" class="btn" id="new-task">New task</button>
+        <button type="button" class="btn needs" id="open-gates" aria-haspopup="dialog"><span id="gates-label">Needs you</span> <span class="count" id="gates-count">0</span></button>
+        <button type="button" class="btn icon" id="theme-toggle" aria-label="Switch to light theme" title="Theme">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="main" class="layout">
+      <aside class="roster" aria-labelledby="roster-title">
+        <h2 id="roster-title">Workers</h2>
+        <div id="agent-list"></div>
+      </aside>
+
+      <section class="floor-wrap" aria-labelledby="floor-title">
+        <h2 id="floor-title" class="visually-hidden">Office floor</h2>
+        <canvas id="floor" width="320" height="176" role="img" aria-label="Office floor" aria-describedby="floor-caption"></canvas>
+        <p class="floor-caption" id="floor-caption"></p>
+      </section>
+
+      <section class="work" aria-label="Workspace">
+        <div class="tabs" role="tablist" aria-label="Panels" id="tabs"></div>
+        <div class="panel" id="panel-terminal" role="tabpanel" aria-labelledby="tab-terminal">
+          <div class="panel-bar">
+            <span class="panel-title" id="term-title">Select an agent to see its terminal</span>
+            <span class="spacer"></span>
+            <button type="button" class="btn small primary" id="term-start" hidden>Start</button>
+            <button type="button" class="btn small" id="term-interrupt" disabled>Interrupt</button>
+            <button type="button" class="btn small danger" id="term-stop" disabled>Stop</button>
+          </div>
+          <div id="terminal" class="terminal-host"></div>
+          <form class="prompt" id="prompt-form">
+            <label for="prompt-input" class="visually-hidden">Message to the selected agent</label>
+            <input id="prompt-input" autocomplete="off" placeholder="Type a prompt for the selected agent" disabled />
+            <button type="submit" class="btn" id="prompt-send" disabled>Send</button>
+          </form>
+        </div>
+        <div class="panel" id="panel-changes" role="tabpanel" aria-labelledby="tab-changes" hidden>
+          <div class="panel-bar">
+            <label for="ws-select">Workspace</label>
+            <select id="ws-select"></select>
+            <span class="spacer"></span>
+            <span class="muted" id="notes-count"></span>
+            <button type="button" class="btn small" id="send-notes" disabled>Send notes</button>
+          </div>
+          <div id="diff" class="diff"></div>
+        </div>
+        <div class="panel" id="panel-board" role="tabpanel" aria-labelledby="tab-board" hidden>
+          <div id="board" class="board"></div>
+        </div>
+        <div class="panel" id="panel-mail" role="tabpanel" aria-labelledby="tab-mail" hidden>
+          <div id="mail" class="mail"></div>
+        </div>
+        <div class="panel" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
+          <ol id="activity" class="activity" tabindex="0" aria-label="Activity log, newest first"></ol>
+        </div>
+      </section>
+    </main>
+
+    <dialog id="gates-dialog" class="sheet" aria-labelledby="gates-title">
+      <div class="sheet-head">
+        <h2 id="gates-title">Needs you</h2>
+        <button type="button" class="btn small" data-close>Close</button>
+      </div>
+      <div id="gates" class="gates"></div>
+    </dialog>
+
+    <dialog id="task-dialog" class="sheet" aria-labelledby="task-title">
+      <form id="task-form" method="dialog">
+        <div class="sheet-head">
+          <h2 id="task-title">New task</h2>
+          <button type="button" class="btn small" data-close>Cancel</button>
+        </div>
+        <label for="t-title">Title</label>
+        <input id="t-title" name="title" required maxlength="200" />
+        <label for="t-body">What should be done</label>
+        <textarea id="t-body" name="body" rows="5" maxlength="20000"></textarea>
+        <label for="t-assignee">Assign to</label>
+        <select id="t-assignee" name="assignee"></select>
+        <label for="t-criteria">Done when these commands pass (one per line)</label>
+        <textarea id="t-criteria" name="criteria" rows="3" placeholder="npm test" class="mono"></textarea>
+        <p class="hint">The daemon runs these in the agent's workspace. Without them, you review the result yourself.</p>
+        <div class="sheet-actions">
+          <button type="submit" class="btn" value="create">Create task</button>
+          <button type="submit" class="btn primary" value="dispatch">Create and start</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>
