@@ -9,7 +9,8 @@ import { request } from "node:http";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { Daemon, daemonInfoFile } from "../src/core/daemon.js";
 import { startServer, type OdServer } from "../src/server/http.js";
 import { rmTemp, tempGitProject, tempProject } from "./helpers.js";
@@ -264,6 +265,29 @@ test("CLI: inside an agent session the CLI never falls back to the human token f
   const r = await runCli(["status"], { OD_AGENT_ID: "builder", OD_SESSION_ID: "s-x" }, { cwd: root });
   assert.notEqual(r.code, 0);
   assert.match(r.err, /agent sessions use OD_URL and OD_TOKEN/);
+});
+
+test("CLI: doctor and the outside-session commands work without a project, and adopt needs a daemon", async () => {
+  const nowhere = mkdtempSync(join(tmpdir(), "od-nowhere-"));
+  try {
+    const doctor = await runCli(["doctor"], {}, { cwd: nowhere, timeoutMs: 60_000 });
+    assert.equal(doctor.code, 0, doctor.err);
+    assert.match(doctor.out, /Agent CLIs found: \d+ of \d+/);
+    assert.match(doctor.out, /Agent sessions outside Orca Difflin: \d+ open now/);
+    const external = await runCli(["external", "--json"], {}, { cwd: nowhere, timeoutMs: 60_000 });
+    assert.equal(external.code, 0, external.err);
+    assert.ok(Array.isArray(JSON.parse(external.out).sessions));
+    const adopt = await runCli(["adopt", "x-0000000000000000"], {}, { cwd: nowhere });
+    assert.notEqual(adopt.code, 0);
+    assert.match(adopt.err, /run "od init"/);
+    // Agents may not list other projects' sessions, and the CLI must not scan locally on their behalf.
+    const { token } = agentToken("researcher");
+    const refused = await runCli(["external"], { OD_URL: srv.url, OD_TOKEN: token }, { cwd: nowhere });
+    assert.notEqual(refused.code, 0);
+    assert.match(refused.err, /reserved for the human/);
+  } finally {
+    rmTemp(nowhere);
+  }
 });
 
 test("chunked bodies over 1 MiB also get a 413 response, not a reset connection", async () => {

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { EventBus } from "../src/core/events.js";
-import { SessionManager, stripAnsi, type SessionInfo } from "../src/core/sessions.js";
+import { ScrollbackBuffer, SessionManager, stripAnsi, type SessionInfo } from "../src/core/sessions.js";
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-agent.js");
 
@@ -49,6 +49,57 @@ test("spawns in a PTY, injects OD_* env, delivers the initial prompt when quiet,
     mgr.deliver(session.id, "work alpha");
     await until(() => stripAnsi(mgr.scrollback(session.id)).includes("working alpha 3"));
     await until(() => mgr.get(session.id).state === "idle");
+  } finally {
+    await mgr.shutdown();
+  }
+});
+
+test("scrollback buffer keeps the newest characters in order, whatever the chunk sizes", () => {
+  const b = new ScrollbackBuffer(10);
+  assert.equal(b.text(), "");
+  b.append("");
+  b.append("abc");
+  b.append("defg");
+  assert.equal(b.text(), "abcdefg");
+  b.append("hijkl");
+  assert.equal(b.text(), "cdefghijkl", "oldest characters dropped first");
+  b.append("0123456789ABCDEF");
+  assert.equal(b.text(), "6789ABCDEF", "a chunk larger than the buffer keeps its own tail");
+  assert.ok(b.size <= 10 + 16);
+
+  const tiny = new ScrollbackBuffer(1000);
+  let expected = "";
+  for (let i = 0; i < 50_000; i++) {
+    const c = String.fromCharCode(97 + (i % 26));
+    tiny.append(c);
+    expected += c;
+  }
+  assert.equal(tiny.text(), expected.slice(-1000), "50k one-character chunks (compaction) keep order");
+});
+
+test("scrollback append cost does not grow with the buffer size", () => {
+  // The old (buffer + chunk).slice(-512 KiB) took about 80 s for this; the chunk list takes milliseconds.
+  const b = new ScrollbackBuffer(512 * 1024);
+  const chunk = "\u001b[32mok\u001b[0m".padEnd(256, "x");
+  const t = Date.now();
+  for (let i = 0; i < (64 * 1024 * 1024) / 256; i++) b.append(chunk);
+  const ms = Date.now() - t;
+  assert.equal(b.text().length, 512 * 1024);
+  assert.ok(ms < 3000, `64 MiB in 256 B chunks took ${ms} ms`);
+});
+
+test("after a burst of output the scrollback stays bounded and a trailing question still marks the session blocked", async () => {
+  const mgr = new SessionManager(new EventBus(null), 600);
+  try {
+    const { session } = start(mgr);
+    await until(() => mgr.scrollback(session.id).includes("fake>"));
+    mgr.input(session.id, "flood 2048\r");
+    await until(() => mgr.get(session.id).state === "blocked", 20_000);
+    const text = mgr.scrollback(session.id);
+    assert.ok(text.length <= 512 * 1024, `scrollback is ${text.length} characters`);
+    assert.ok(text.length > 400 * 1024, "the buffer was filled");
+    // ConPTY may add cursor sequences after the question, so look at the plain-text tail.
+    assert.match(stripAnsi(text).slice(-200), /Do you want to proceed\? \(y\/n\)\s*$/);
   } finally {
     await mgr.shutdown();
   }

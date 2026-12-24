@@ -21,6 +21,7 @@ import type { Daemon, Actor } from "../core/daemon.js";
 import { MODES, type Mode, type PermissionMode } from "../core/config.js";
 import type { SessionState } from "../core/sessions.js";
 import { OdError, isRecord } from "../core/util.js";
+import { OutputPump } from "./output-pump.js";
 
 export const BODY_LIMIT = 1024 * 1024;
 /** Oversized bodies up to this size are drained so the client sees the 413; beyond it the connection is closed. */
@@ -105,10 +106,15 @@ function routes(d: Daemon): Route[] {
     scope,
     handler,
   });
+  /** Brought-in sessions exist for the human (and themselves) only. */
+  const visible = (ctx: Ctx, agentId: string) => ctx.actor.kind === "human" || ctx.actor.id === agentId || !d.isVisitor(agentId);
   const actorAgentId = (ctx: Ctx) => (ctx.actor.kind === "agent" ? ctx.actor.id : null);
   return [
     r("GET", "/api/whoami", "any", (c) => ({ actor: c.actor, sessionId: c.sessionId, mode: d.config().mode })),
-    r("GET", "/api/status", "any", () => d.status()),
+    r("GET", "/api/status", "any", (c) => {
+      const s = d.status();
+      return { ...s, agents: (s.agents as Array<{ id: string }>).filter((a) => visible(c, a.id)) };
+    }),
     r("GET", "/api/config", "human", () => ({ config: d.config(), effective: d.effective() })),
     r("PUT", "/api/mode", "human", (c) => {
       const mode = str(c.body, "mode") as Mode;
@@ -117,7 +123,7 @@ function routes(d: Daemon): Route[] {
     }),
     r("POST", "/api/config/reload", "human", () => ({ config: d.reloadConfig() })),
     r("GET", "/api/engines", "any", () => d.engines()),
-    r("GET", "/api/agents", "any", () => d.agents()),
+    r("GET", "/api/agents", "any", (c) => d.agents().filter((a) => visible(c, a.id))),
     r("POST", "/api/agents/:id/start", "any", (c) =>
       d.startAgent(
         c.params[0]!,
@@ -125,8 +131,21 @@ function routes(d: Daemon): Route[] {
         c.actor,
       ),
     ),
-    r("GET", "/api/sessions", "any", () => d.sessions.list()),
-    r("GET", "/api/sessions/:id", "any", (c) => d.sessions.get(c.params[0]!)),
+    r("DELETE", "/api/agents/:id", "human", (c) => {
+      d.removeVisitor(c.params[0]!);
+      return { ok: true };
+    }),
+    // Human only: titles and folders of unrelated projects are none of an agent's business.
+    r("GET", "/api/external", "human", () => d.externalSessions()),
+    r("POST", "/api/external/:id/adopt", "human", (c) =>
+      d.adopt(c.params[0]!, { permissions: str(c.body, "permissions", false) as PermissionMode | undefined, model: str(c.body, "model", false) }),
+    ),
+    r("GET", "/api/sessions", "any", (c) => d.sessions.list().filter((s) => visible(c, s.agentId))),
+    r("GET", "/api/sessions/:id", "any", (c) => {
+      const s = d.sessions.get(c.params[0]!);
+      if (!visible(c, s.agentId)) throw new OdError(404, "session not found");
+      return s;
+    }),
     r("POST", "/api/sessions/:id/prompt", "human", (c) => {
       d.sessions.deliver(c.params[0]!, str(c.body, "text")!);
       return { ok: true };
@@ -157,6 +176,7 @@ function routes(d: Daemon): Route[] {
     r("GET", "/api/wait/:id", "any", async (c) => {
       const states = (c.query.get("until") ?? "idle").split(",") as SessionState[];
       for (const s of states) if (!["idle", "working", "blocked", "exited"].includes(s)) throw new OdError(400, "until must list idle, working, blocked or exited");
+      if (!visible(c, c.params[0]!)) throw new OdError(404, "agent not found");
       const res = await d.wait(c.params[0]!, states, Number(c.query.get("timeout") ?? "600"));
       return { reached: res !== null, session: res };
     }),
@@ -191,6 +211,12 @@ function routes(d: Daemon): Route[] {
       return { ok: true };
     }),
     r("POST", "/api/workspaces/:id/notes", "human", (c) => d.sendReviewNotes(c.params[0]!, c.body.notes as never)),
+    // Shipping changes the project branch or publishes code: the human decides, never an agent.
+    r("GET", "/api/workspaces/:id/ship", "human", (c) => d.shipStatus(c.params[0]!)),
+    r("POST", "/api/workspaces/:id/commit", "human", (c) => d.commitWorkspace(c.params[0]!, str(c.body, "message")!)),
+    r("POST", "/api/workspaces/:id/merge", "human", (c) => d.mergeWorkspace(c.params[0]!)),
+    r("POST", "/api/workspaces/:id/pr", "human", (c) => d.openPullRequest(c.params[0]!, { title: str(c.body, "title", false), body: str(c.body, "body", false) })),
+    r("GET", "/api/github/issues/:id", "human", (c) => d.issue(c.params[0]!)),
     r("GET", "/api/memory/:id", "any", (c) => {
       const me = actorAgentId(c);
       if (me && me !== c.params[0]) throw new OdError(403, "agents can only read their own memory file through the API");
@@ -400,25 +426,31 @@ export function startServer(d: Daemon, port: number): Promise<OdServer> {
   });
 }
 
-/** Streams events to one UI client; terminal output only for sessions the client attached, batched per frame. */
+/**
+ * Streams events to one UI client; terminal output only for sessions the client attached, batched per frame and
+ * throttled when the client falls behind (see {@link OutputPump}).
+ */
 function attachClient(d: Daemon, ws: WebSocket): void {
   const attached = new Set<string>();
-  const pending = new Map<string, string>();
-  let flushTimer: NodeJS.Timeout | null = null;
   const send = (msg: unknown) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
   };
-  const flush = () => {
-    flushTimer = null;
-    for (const [id, data] of pending) send({ type: "output", sessionId: id, data });
-    pending.clear();
-  };
+  const pump = new OutputPump({
+    send,
+    buffered: () => ws.bufferedAmount,
+    snapshot: (id) => {
+      try {
+        return d.sessions.scrollback(id);
+      } catch {
+        // The session was pruned while the client lagged: nothing left to show.
+        return null;
+      }
+    },
+  });
   const off = d.bus.on((e) => {
     if (e.type === "session.output") {
       const id = e.id as string;
-      if (!attached.has(id)) return;
-      pending.set(id, (pending.get(id) ?? "") + (e.data as string));
-      if (!flushTimer) flushTimer = setTimeout(flush, 16);
+      if (attached.has(id)) pump.push(id, e.data as string);
       return;
     }
     send({ type: "event", event: e });
@@ -430,8 +462,13 @@ function attachClient(d: Daemon, ws: WebSocket): void {
       const id = msg.sessionId;
       if (msg.type === "attach") {
         attached.add(id);
+        // The snapshot already holds anything queued for this session.
+        pump.drop(id);
         send({ type: "scrollback", sessionId: id, data: d.sessions.scrollback(id) });
-      } else if (msg.type === "detach") attached.delete(id);
+      } else if (msg.type === "detach") {
+        attached.delete(id);
+        pump.drop(id);
+      }
       else if (msg.type === "input" && typeof msg.data === "string") d.sessions.input(id, msg.data);
       else if (msg.type === "resize") d.sessions.resize(id, Number(msg.cols), Number(msg.rows));
     } catch (err) {
@@ -440,7 +477,7 @@ function attachClient(d: Daemon, ws: WebSocket): void {
   });
   ws.on("close", () => {
     off();
-    if (flushTimer) clearTimeout(flushTimer);
+    pump.close();
   });
   send({ type: "hello", status: d.status() });
 }

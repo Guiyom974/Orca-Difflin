@@ -508,9 +508,15 @@ textarea {
   background: var(--idle);
 }
 .dot.exited,
-.dot.offline {
+.dot.offline,
+.dot.ended {
   background: transparent;
   border: 2px solid var(--offline);
+}
+/* Running, but the program does not say what it is doing. */
+.dot.open {
+  background: transparent;
+  border: 2px solid var(--idle);
 }
 
 .state-text {
@@ -533,6 +539,52 @@ textarea {
   font: 600 var(--step--1) / 1.2 var(--font-head);
   color: var(--ink-soft);
   margin: 0 0 var(--space-1);
+}
+
+.elsewhere {
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: var(--border-w) solid var(--line);
+}
+
+.elsewhere-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-1);
+}
+
+.elsewhere-head h2 {
+  margin: 0;
+}
+
+.closed {
+  margin-top: var(--space-2);
+}
+
+.closed summary {
+  min-height: var(--target);
+  display: flex;
+  align-items: center;
+  font-size: var(--step--1);
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+/* display: flex removes the native marker, so draw one that still shows open and closed. */
+.closed summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin: 0 var(--space-2) 0 2px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+}
+
+.closed[open] summary::before {
+  transform: rotate(45deg);
 }
 
 .brand-name {
@@ -632,6 +684,76 @@ textarea {
 textarea {
   resize: vertical;
   width: 100%;
+}
+
+/* ------------------------------------------------------------------ ship bar (commit, merge, pull request) */
+
+.ship-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: var(--border-w) solid var(--line);
+}
+
+.ship-state,
+.ship-result {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ship-result:empty,
+.ship-reasons:empty {
+  display: none;
+}
+
+.ship-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.ship-commit {
+  display: flex;
+  gap: var(--space-2);
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.ship-commit input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ship-reasons {
+  margin: 0;
+  padding-left: var(--space-4);
+}
+
+.ship-result a {
+  color: inherit;
+}
+
+.inline-field {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.inline-field input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The bell shows its state by fill as well as by the aria-pressed attribute screen readers announce. */
+#notify-toggle svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+}
+
+#notify-toggle[aria-pressed="true"] svg {
+  fill: currentColor;
 }
 
 /* ------------------------------------------------------------------ diff */
@@ -867,6 +989,7 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-3);
   margin-bottom: var(--space-3);
 }
 
@@ -874,6 +997,34 @@ textarea {
   font-size: var(--step-1);
   color: var(--ink);
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sheet-head .btn {
+  flex: none;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-1) var(--space-4);
+  margin: 0;
+}
+
+.facts dt {
+  color: var(--ink-soft);
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sheet .field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
 }
 
 .sheet form {
@@ -995,8 +1146,9 @@ textarea {
       "roster"
       "work";
   }
+  /* Tall enough that the sessions elsewhere show below a default team without scrolling. */
   .roster {
-    max-height: 220px;
+    max-height: 420px;
   }
   .board {
     grid-template-columns: repeat(6, minmax(200px, 85vw));

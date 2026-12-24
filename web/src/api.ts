@@ -18,6 +18,8 @@ export interface SessionInfo {
   message: string | null;
   tool: string | null;
   hooks: boolean;
+  /** Shared view of a terminal another program owns. */
+  attached: boolean;
   startedAt: string;
   updatedAt: string;
   exitCode: number | null;
@@ -30,10 +32,39 @@ export interface AgentView {
   engine: string;
   model?: string;
   brief?: string;
-  kind: "orchestrator" | "member" | "worker";
+  /** `visitor`: a session brought in from outside; it takes prompts, but no mail and no tasks. */
+  kind: "orchestrator" | "member" | "worker" | "visitor";
   session: SessionInfo | null;
   unread: number;
   taskId: string | null;
+}
+
+/** An agent CLI the daemon knows, and whether it is installed. */
+export interface EngineStatus {
+  id: string;
+  name: string;
+  installed: boolean;
+}
+
+/** A session running or recently used outside Orca Difflin. `action` is null when it cannot be brought in. */
+export interface ExternalSession {
+  id: string;
+  engineId: string;
+  engineName: string;
+  host: string | null;
+  title: string | null;
+  cwd: string | null;
+  state: "working" | "blocked" | "idle" | "open" | "ended";
+  lastActivity: string | null;
+  count: number;
+  action: "attach" | "copy" | "takeover" | "resume" | null;
+  reason: string | null;
+}
+
+export interface ExternalScan {
+  scannedAt: string;
+  sessions: ExternalSession[];
+  notes: string[];
 }
 
 export interface CriterionResult {
@@ -77,6 +108,33 @@ export interface Workspace {
   branch: string | null;
   owner: string | null;
   taskId: string | null;
+}
+
+/** One ship action and, when it is not possible now, why. */
+export interface ShipAction {
+  ok: boolean;
+  reason: string | null;
+}
+
+/** What can be done with a workspace's work (GET /api/workspaces/:id/ship). */
+export interface ShipStatus {
+  workspaceId: string;
+  kind: "worktree" | "folder";
+  branch: string | null;
+  target: string | null;
+  ahead: number;
+  uncommitted: number;
+  commit: ShipAction;
+  merge: ShipAction;
+  pr: ShipAction;
+}
+
+/** A GitHub issue, to start a task from (GET /api/github/issues/:n). */
+export interface Issue {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
 }
 
 export interface DiffLine {

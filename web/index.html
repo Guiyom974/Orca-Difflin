@@ -24,6 +24,9 @@
       <div class="top-actions">
         <button type="button" class="btn" id="new-task">New task</button>
         <button type="button" class="btn needs" id="open-gates" aria-haspopup="dialog"><span id="gates-label">Needs you</span> <span class="count" id="gates-count">0</span></button>
+        <button type="button" class="btn icon" id="notify-toggle" aria-pressed="false" aria-label="Notify me when an agent needs me" title="Notify me when an agent needs me">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2a4 4 0 0 0-4 4v3l-1.5 2h11L12 9V6a4 4 0 0 0-4-4zM6.5 13a1.5 1.5 0 0 0 3 0" /></svg>
+        </button>
         <button type="button" class="btn icon" id="theme-toggle" aria-label="Switch to light theme" title="Theme">
           <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4" /></svg>
         </button>
@@ -34,6 +37,13 @@
       <aside class="roster" aria-labelledby="roster-title">
         <h2 id="roster-title">Workers</h2>
         <div id="agent-list"></div>
+        <section class="elsewhere" aria-labelledby="elsewhere-title">
+          <div class="elsewhere-head">
+            <h2 id="elsewhere-title">Elsewhere on this PC</h2>
+            <button type="button" class="btn small" id="elsewhere-refresh">Refresh</button>
+          </div>
+          <div id="elsewhere-list"></div>
+        </section>
       </aside>
 
       <section class="floor-wrap" aria-labelledby="floor-title">
@@ -48,9 +58,12 @@
           <div class="panel-bar">
             <span class="panel-title" id="term-title">Select an agent to see its terminal</span>
             <span class="spacer"></span>
+            <label for="start-engine" class="visually-hidden">Agent CLI to start</label>
+            <select id="start-engine" hidden></select>
             <button type="button" class="btn small primary" id="term-start" hidden>Start</button>
             <button type="button" class="btn small" id="term-interrupt" disabled>Interrupt</button>
             <button type="button" class="btn small danger" id="term-stop" disabled>Stop</button>
+            <button type="button" class="btn small" id="term-remove" hidden>Remove</button>
           </div>
           <div id="terminal" class="terminal-host"></div>
           <form class="prompt" id="prompt-form">
@@ -67,6 +80,20 @@
             <span class="muted" id="notes-count"></span>
             <button type="button" class="btn small" id="send-notes" disabled>Send notes</button>
           </div>
+          <section class="ship-bar" id="ship-bar" aria-label="Ship these changes" hidden>
+            <p class="ship-state" id="ship-state"></p>
+            <div class="ship-actions">
+              <form class="ship-commit" id="ship-commit">
+                <label for="ship-message" class="visually-hidden">Commit message</label>
+                <input id="ship-message" maxlength="500" placeholder="Commit message" autocomplete="off" />
+                <button type="submit" class="btn small" id="ship-commit-btn">Commit all</button>
+              </form>
+              <button type="button" class="btn small" id="ship-merge" aria-haspopup="dialog">Merge</button>
+              <button type="button" class="btn small" id="ship-pr" aria-haspopup="dialog">Open pull request</button>
+            </div>
+            <ul class="ship-reasons hint" id="ship-reasons"></ul>
+            <p class="ship-result" id="ship-result" role="status"></p>
+          </section>
           <div id="diff" class="diff"></div>
         </div>
         <div class="panel" id="panel-board" role="tabpanel" aria-labelledby="tab-board" hidden>
@@ -95,18 +122,64 @@
           <h2 id="task-title">New task</h2>
           <button type="button" class="btn small" data-close>Cancel</button>
         </div>
+        <label for="t-issue">Start from a GitHub issue (optional)</label>
+        <div class="inline-field">
+          <input id="t-issue" inputmode="numeric" maxlength="10" placeholder="Issue number, e.g. 42" autocomplete="off" aria-describedby="t-issue-hint" />
+          <button type="button" class="btn small" id="t-issue-fill">Fill in</button>
+        </div>
+        <p class="hint" id="t-issue-hint">Copies the issue's title and text below, using your gh login.</p>
         <label for="t-title">Title</label>
         <input id="t-title" name="title" required maxlength="200" />
         <label for="t-body">What should be done</label>
         <textarea id="t-body" name="body" rows="5" maxlength="20000"></textarea>
         <label for="t-assignee">Assign to</label>
         <select id="t-assignee" name="assignee"></select>
+        <label for="t-engine">Run with</label>
+        <select id="t-engine" name="engine" aria-describedby="t-engine-hint"></select>
+        <p class="hint" id="t-engine-hint"></p>
         <label for="t-criteria">Done when these commands pass (one per line)</label>
         <textarea id="t-criteria" name="criteria" rows="3" placeholder="npm test" class="mono"></textarea>
         <p class="hint">The daemon runs these in the agent's workspace. Without them, you review the result yourself.</p>
         <div class="sheet-actions">
           <button type="submit" class="btn" value="create">Create task</button>
           <button type="submit" class="btn primary" value="dispatch">Create and start</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="elsewhere-dialog" class="sheet" aria-labelledby="ew-title">
+      <form id="elsewhere-form" method="dialog">
+        <div class="sheet-head">
+          <h2 id="ew-title"></h2>
+          <button type="button" class="btn small" data-close>Close</button>
+        </div>
+        <dl class="facts" id="ew-facts"></dl>
+        <p id="ew-explain"></p>
+        <div class="field" id="ew-permissions-field">
+          <label for="ew-permissions">What it may do without asking you</label>
+          <select id="ew-permissions">
+            <option value="supervised">Nothing, it asks first</option>
+            <option value="auto-edits">Edit files</option>
+            <option value="auto">Edit files and what it judges safe</option>
+            <option value="full">Everything, it never asks</option>
+            <option value="plan">Read and plan only, no changes</option>
+          </select>
+        </div>
+        <div class="sheet-actions">
+          <button type="submit" class="btn primary" id="ew-submit"></button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="ship-dialog" class="sheet" aria-labelledby="ship-dialog-title" aria-describedby="ship-dialog-text">
+      <form method="dialog">
+        <div class="sheet-head">
+          <h2 id="ship-dialog-title"></h2>
+        </div>
+        <p id="ship-dialog-text"></p>
+        <div class="sheet-actions">
+          <button type="submit" class="btn" value="cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="ship-dialog-ok"></button>
         </div>
       </form>
     </dialog>

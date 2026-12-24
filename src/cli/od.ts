@@ -13,7 +13,8 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { CONFIG_FILE, MODES, defaultConfig, loadConfig, saveConfig, type Mode } from "../core/config.js";
-import { detectEngines } from "../core/engines.js";
+import { detectEngines, listEngines } from "../core/engines.js";
+import { ExternalScanner, type ExternalScan, type ExternalSession } from "../core/external.js";
 import { ptyAvailable } from "../core/pty.js";
 import { Daemon, daemonInfoFile } from "../core/daemon.js";
 import { startServer } from "../server/http.js";
@@ -26,16 +27,23 @@ Project
   od serve [--port P] [--open]                  start the daemon and web UI for this project
   od open                                       open the web UI (sign-in link)
   od mode [orca|difflin]                        show or switch the lens
-  od status | agents | sessions | engines | doctor | whoami
+  od status | agents | sessions | engines | doctor [--all] | whoami
+
+Sessions started elsewhere (VS Code extensions, terminals, Auto-Harness)
+  od external                                   list what is open now or was used in the last 24 hours
+  od adopt <id> [--permissions P] [--model M]   continue one here (a copy while it is open elsewhere)
 
 Agents and tasks
   od start <agent> [--engine E] [--model M] [--permissions supervised|auto-edits|auto|full|plan] [--prompt P]
   od task list [--ready] | show <id>
-  od task create "<title>" [--body B] [--deps a,b] [--assignee id] [--criteria "cmd"]...
+  od task create "<title>" [--issue N] [--body B] [--deps a,b] [--assignee id] [--criteria "cmd"]...
+                                     --issue N fills title and body from GitHub issue N (needs gh)
   od task update <id> [--status S] [--assignee id] [--title T] [--body B]
   od task done <id> [--note N]       declare done: the daemon runs the checks
   od task dispatch <id> [--engine E] start work according to the mode policy
   od task approve <id>               approve criteria an agent proposed (human)
+  od ship <workspace> [--commit "message"] [--merge | --pr [--title T] [--body B]]
+                                     without flags: what can be done; merge goes into the project's branch (human)
 
 Team protocol
   od send <agent|human|broadcast> --act request|inform|query|propose|agree|refuse|done --subject S [--body B] [--reply-to ID]
@@ -54,7 +62,7 @@ interface Args {
   bools: Set<string>;
 }
 
-const BOOL_FLAGS = new Set(["json", "ready", "all", "open", "force", "help"]);
+const BOOL_FLAGS = new Set(["json", "ready", "all", "open", "force", "help", "merge", "pr"]);
 
 /** Parses argv into positionals, repeatable `--flag value` pairs and boolean flags. */
 function parse(argv: string[]): Args {
@@ -129,6 +137,34 @@ function print(a: Args, data: unknown, human: () => string): void {
 
 type Row = Record<string, unknown>;
 const rows = (d: unknown) => (Array.isArray(d) ? (d as Row[]) : []);
+
+const EXTERNAL_STATE: Record<ExternalSession["state"], string> = { blocked: "needs you", working: "working", idle: "idle", open: "open", ended: "closed" };
+const ADOPT_WORD = { attach: "attach", copy: "copy", takeover: "take over", resume: "resume" } as const;
+
+/** Sessions outside Orca Difflin: from the daemon when one runs here, otherwise scanned by this process. */
+async function externalSessions(): Promise<ExternalScan> {
+  const root = findRoot();
+  const agent = Boolean(process.env.OD_TOKEN || process.env.OD_AGENT_ID || process.env.OD_SESSION_ID);
+  // Agents go through the API, which refuses them; scanning locally here would sidestep that.
+  if (agent || (root && Daemon.running(root))) return (await call("GET", "/api/external")) as ExternalScan;
+  const cfg = root ? loadConfig(root) : defaultConfig("none");
+  return new ExternalScanner(() => listEngines(cfg)).list();
+}
+
+function describeExternal(scan: ExternalScan): string {
+  const line = (s: ExternalSession) => {
+    const what = s.title ?? (s.count > 1 ? `${s.count} windows, nothing in flight` : s.action ? "(no title)" : "nothing in flight");
+    const where = [s.host, s.cwd ? basename(s.cwd) : null].filter(Boolean).join(", ");
+    return `  ${EXTERNAL_STATE[s.state].padEnd(9)} ${s.engineName.padEnd(18)} ${what.slice(0, 60).padEnd(60)} ${where}\n            ${s.action ? `${ADOPT_WORD[s.action]}: od adopt ${s.id}` : (s.reason ?? "")}`;
+  };
+  const open = scan.sessions.filter((s) => s.state !== "ended");
+  const closed = scan.sessions.filter((s) => s.state === "ended");
+  return [
+    open.length > 0 ? `Open now\n${open.map(line).join("\n")}` : "No agent sessions are open outside Orca Difflin.",
+    ...(closed.length > 0 ? [`Closed in the last 24 hours\n${closed.map(line).join("\n")}`] : []),
+    ...scan.notes.map((n) => `Note: ${n}`),
+  ].join("\n\n");
+}
 
 /** Claude Code hook shim: forward stdin JSON, print the daemon's decision, never fail. */
 async function hook(event: string | undefined): Promise<void> {
@@ -225,12 +261,18 @@ async function main(argv: string[]): Promise<void> {
     case "doctor": {
       const root = findRoot();
       console.log(`node ${process.version}  |  PTY: ${ptyAvailable() ? "node-pty ok" : "missing (pipes fallback)"}  |  project: ${root ?? "none"}`);
-      if (root) {
-        const cfg = loadConfig(root);
-        for (const e of detectEngines(cfg)) console.log(`  ${e.installed ? "ok     " : "missing"} ${e.name.padEnd(12)} ${e.installed ? e.path : e.installHint}`);
-        console.log(`  daemon: ${existsSync(daemonInfoFile(root)) ? "advertised" : "not running"}`);
-      }
-      return;
+      // Outside a project the built-in engines are still worth listing: that is how people check their setup first.
+      const cfg = root ? loadConfig(root) : defaultConfig("none");
+      const engines = detectEngines(cfg);
+      const missing = engines.filter((e) => !e.installed);
+      console.log(`\nAgent CLIs found: ${engines.length - missing.length} of ${engines.length}`);
+      for (const e of engines) if (e.installed) console.log(`  ok       ${e.name.padEnd(20)} ${e.path}`);
+      if (a.bools.has("all")) for (const e of missing) console.log(`  missing  ${e.name.padEnd(20)} ${e.installHint}`);
+      else if (missing.length > 0) console.log(`  missing  ${missing.map((e) => e.name).join(", ")}\n           (od doctor --all shows how to install them)`);
+      if (root) console.log(`\nDaemon: ${Daemon.running(root) ? "running" : "not running"}`);
+      const { sessions } = await externalSessions();
+      const open = sessions.filter((s) => s.state !== "ended").reduce((n, s) => n + s.count, 0);
+      return console.log(`\nAgent sessions outside Orca Difflin: ${open} open now, ${sessions.filter((s) => s.state === "ended").length} closed in the last 24 hours (od external lists them)`);
     }
     case "mode": {
       if (!sub) {
@@ -263,7 +305,16 @@ async function main(argv: string[]): Promise<void> {
     }
     case "engines": {
       const d = await call("GET", "/api/engines");
-      return print(a, d, () => rows(d).map((x) => `${x.installed ? "ok     " : "missing"} ${String(x.id).padEnd(10)} ${String(x.name)}`).join("\n"));
+      return print(a, d, () => rows(d).map((x) => `${x.installed ? "ok     " : "missing"} ${String(x.id).padEnd(10)} ${String(x.name).padEnd(20)} ${x.installed ? "" : String(x.installHint)}`.trimEnd()).join("\n"));
+    }
+    case "external": {
+      const d = await externalSessions();
+      return print(a, d, () => describeExternal(d));
+    }
+    case "adopt": {
+      if (!sub) throw new OdError(400, "usage: od adopt <id> (see od external)");
+      const s = (await call("POST", `/api/external/${sub}/adopt`, { permissions: flag(a, "permissions"), model: flag(a, "model") })) as Row;
+      return print(a, s, () => `${s.attached ? "attached as" : "continuing here as"} ${String(s.agentId)}: ${String(s.display)}`);
     }
     case "start": {
       if (!sub) throw new OdError(400, "usage: od start <agent>");
@@ -272,6 +323,8 @@ async function main(argv: string[]): Promise<void> {
     }
     case "task":
       return task(a, sub, rest);
+    case "ship":
+      return ship(a, sub);
     case "send": {
       // The recipient may also be the first word (`od send builder --subject ...`).
       const r = (await call("POST", "/api/messages", { to: flag(a, "to") ?? sub, act: flag(a, "act") ?? "inform", subject: flag(a, "subject"), body: flag(a, "body"), inReplyTo: flag(a, "reply-to") })) as Row;
@@ -318,6 +371,29 @@ async function main(argv: string[]): Promise<void> {
   }
 }
 
+/** `od ship <workspace>`: shows what can be done, or commits, merges or opens a pull request (human only). */
+async function ship(a: Args, id: string | undefined): Promise<void> {
+  if (!id) throw new OdError(400, 'usage: od ship <workspace> [--commit "message"] [--merge | --pr] (workspace ids are in the Changes tab)');
+  const base = `/api/workspaces/${encodeURIComponent(id)}`;
+  const message = flag(a, "commit");
+  const out: string[] = [];
+  if (message !== undefined) out.push(`committed ${String(((await call("POST", `${base}/commit`, { message })) as Row).commit).slice(0, 10)}`);
+  if (a.bools.has("merge")) out.push(`merged into ${String(((await call("POST", `${base}/merge`, {})) as Row).into)}`);
+  if (a.bools.has("pr")) {
+    const pr = (await call("POST", `${base}/pr`, { title: flag(a, "title"), body: flag(a, "body") })) as Row;
+    out.push(`${pr.existed ? "pull request already open" : "opened pull request"}: ${String(pr.url)}`);
+  }
+  if (out.length > 0) return console.log(out.join("\n"));
+  const st = (await call("GET", `${base}/ship`)) as Row;
+  const action = (name: string, v: unknown) => {
+    const r = v as { ok: boolean; reason: string | null };
+    return `  ${name.padEnd(7)} ${r.ok ? "ready" : `no: ${String(r.reason)}`}`;
+  };
+  return print(a, st, () =>
+    [`${id}: ${st.branch ? `branch ${String(st.branch)}` : "project folder"}, ${String(st.ahead)} commit(s) ahead of ${String(st.target ?? "?")}, ${String(st.uncommitted)} uncommitted file(s)`, action("commit", st.commit), action("merge", st.merge), action("pr", st.pr)].join("\n"),
+  );
+}
+
 async function task(a: Args, sub: string | undefined, rest: string[]): Promise<void> {
   const id = rest[0];
   const need = () => {
@@ -337,10 +413,14 @@ async function task(a: Args, sub: string | undefined, rest: string[]): Promise<v
     }
     case "create": {
       const deps = flag(a, "deps");
+      const ref = flag(a, "issue");
+      // A GitHub issue gives the defaults; a title or body typed here still wins.
+      const issue = ref ? ((await call("GET", `/api/github/issues/${encodeURIComponent(ref.replace(/^#/, ""))}`)) as Row) : null;
       // Accept the title as a flag or as the remaining words, since `od task create "Fix login"` is what people type.
-      const title = flag(a, "title") ?? (rest.length > 0 ? rest.join(" ") : undefined);
-      if (!title) throw new OdError(400, 'usage: od task create "<title>" [--body B] [--assignee id] [--criteria "cmd"]...');
-      const t = (await call("POST", "/api/tasks", { title, body: flag(a, "body"), assignee: flag(a, "assignee") ?? null, deps: deps ? deps.split(",").map((s) => s.trim()) : [], criteria: a.flags.get("criteria") })) as Row;
+      const title = flag(a, "title") ?? (rest.length > 0 ? rest.join(" ") : issue ? `#${String(issue.number)} ${String(issue.title)}` : undefined);
+      if (!title) throw new OdError(400, 'usage: od task create "<title>" [--issue N] [--body B] [--assignee id] [--criteria "cmd"]...');
+      const body = flag(a, "body") ?? (issue ? `${String(issue.body)}\n\nFrom ${String(issue.url)}`.trim() : undefined);
+      const t = (await call("POST", "/api/tasks", { title, body, assignee: flag(a, "assignee") ?? null, deps: deps ? deps.split(",").map((s) => s.trim()) : [], criteria: a.flags.get("criteria") })) as Row;
       return print(a, t, () => `created ${String(t.id)}${(t.proposedCriteria as string[]).length > 0 ? " (criteria proposed; the human must approve them)" : ""}`);
     }
     case "update": {

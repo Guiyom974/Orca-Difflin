@@ -29,12 +29,13 @@ export interface Workspace {
  * Runs git with an argument array (no shell).
  * @param args Git arguments.
  * @param cwd Working directory.
+ * @param opts Optional environment and timeout (network commands such as push need both).
  * @returns stdout as UTF-8.
  * @throws OdError(500) with git's stderr as the internal cause.
  */
-export function git(args: string[], cwd: string): Promise<string> {
+export function git(args: string[], cwd: string, opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<string> {
   return new Promise((resolvePromise, reject) => {
-    execFile("git", args, { cwd, maxBuffer: 32 * 1024 * 1024, windowsHide: true, encoding: "utf-8" }, (err, stdout, stderr) => {
+    execFile("git", args, { cwd, env: opts.env, timeout: opts.timeoutMs ?? 0, maxBuffer: 32 * 1024 * 1024, windowsHide: true, encoding: "utf-8" }, (err, stdout, stderr) => {
       if (err) reject(new OdError(500, `git ${args[0]} failed`, `${err.message}\n${stderr}`));
       else resolvePromise(stdout);
     });
@@ -197,6 +198,18 @@ export class WorkspaceStore {
     this.items.push(ws);
     this.save();
     this.bus.emit("workspace.created", { workspace: ws });
+    return ws;
+  }
+
+  /**
+   * Moves a workspace's base commit, so its diff starts from there (used after its branch was merged).
+   * @throws OdError(404) for an unknown workspace.
+   */
+  setBase(id: string, base: string): Workspace {
+    const ws = this.get(id);
+    ws.base = base;
+    this.save();
+    this.bus.emit("workspace.updated", { workspace: ws });
     return ws;
   }
 

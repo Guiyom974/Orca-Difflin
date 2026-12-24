@@ -3,13 +3,16 @@
  * two lenses over the same objects: Orca (worker roster, terminal, changes, tasks) and Difflin (office floor,
  * team roster, mail, board). Switching the lens switches the daemon's mode, since mode and lens are one setting.
  */
-import { api, Live, type AgentView, type Gate, type Mode, type OdEvent, type ServerMessage, type Status, type Task, type Workspace } from "./api.js";
+import { api, Live, type AgentView, type EngineStatus, type Gate, type Issue, type Mode, type OdEvent, type ServerMessage, type Status, type Task, type Workspace } from "./api.js";
 import { renderBoard } from "./board.js";
 import { DiffView } from "./diff.js";
 import { byId, h, replace } from "./dom.js";
+import { Elsewhere } from "./elsewhere.js";
 import { Floor } from "./floor.js";
 import { renderGates } from "./gates.js";
 import { addActivity, renderMail } from "./mail.js";
+import { Notifier } from "./notify.js";
+import { ShipBar } from "./ship.js";
 import { TerminalView } from "./terminal.js";
 
 type Tab = "terminal" | "changes" | "board" | "mail" | "activity";
@@ -25,7 +28,7 @@ const LENS: Record<Mode, { roster: string; gates: string; tabs: Array<[Tab, stri
       ["board", "Tasks"],
       ["activity", "Activity"],
     ],
-    groups: { worker: "On tasks", member: "Standing agents", orchestrator: "Standing agents" },
+    groups: { worker: "On tasks", member: "Standing agents", orchestrator: "Standing agents", visitor: "Brought in" },
   },
   difflin: {
     roster: "Team",
@@ -37,7 +40,7 @@ const LENS: Record<Mode, { roster: string; gates: string; tabs: Array<[Tab, stri
       ["changes", "Changes"],
       ["activity", "Activity"],
     ],
-    groups: { orchestrator: "Manager", member: "Team", worker: "Temps" },
+    groups: { orchestrator: "Manager", member: "Team", worker: "Temps", visitor: "Visitors" },
   },
 };
 
@@ -51,6 +54,7 @@ const state = {
   tasks: [] as Task[],
   gates: [] as Gate[],
   workspaces: [] as Workspace[],
+  engines: [] as EngineStatus[],
   selected: null as string | null,
   tab: "terminal" as Tab,
 };
@@ -71,8 +75,21 @@ const live = new Live(onServerMessage, (up) => {
   else void refresh();
 });
 const terminal = new TerminalView(byId("terminal"), live);
-const diff = new DiffView(toast);
+const ship = new ShipBar({
+  toast,
+  merged: () => void diff.load(),
+  defaultMessage: (workspaceId) => {
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    const task = ws?.taskId ? state.tasks.find((t) => t.id === ws.taskId) : undefined;
+    return task?.title ?? `Work from ${ws?.owner ? nameOf(ws.owner) : workspaceId}`;
+  },
+});
+const diff = new DiffView(toast, (id) => void ship.load(id));
 const floor = new Floor(byId<HTMLCanvasElement>("floor"), byId("floor-caption"), (id) => select(id));
+const elsewhere = new Elsewhere({ toast, adopted: (id) => void refresh().then(() => select(id)) });
+
+/** Agents that can be mailed and given tasks: everyone except per-task workers and brought-in sessions. */
+const standing = () => state.agents.filter((a) => a.kind !== "worker" && a.kind !== "visitor");
 
 // ------------------------------------------------------------------ theme and lens
 
@@ -159,7 +176,7 @@ function showTab(tab: Tab): void {
   renderTabs();
   byId(`tab-${tab}`).focus();
   if (tab === "changes") void diff.load();
-  if (tab === "mail") void renderMail(byId("mail"), state.agents.filter((a) => a.kind !== "worker"), state.selected, toast);
+  if (tab === "mail") void renderMail(byId("mail"), standing(), state.selected, toast);
   if (tab === "board") renderBoardPanel();
 }
 
@@ -176,7 +193,7 @@ byId("tabs").addEventListener("keydown", (e) => {
 function renderRoster(): void {
   const host = byId("agent-list");
   const groups = LENS[state.mode].groups;
-  const order: AgentView["kind"][] = state.mode === "orca" ? ["worker", "orchestrator", "member"] : ["orchestrator", "member", "worker"];
+  const order: AgentView["kind"][] = state.mode === "orca" ? ["worker", "orchestrator", "member", "visitor"] : ["orchestrator", "member", "worker", "visitor"];
   const row = (a: AgentView): HTMLElement => {
     const st = a.session?.state ?? "offline";
     return h(
@@ -222,7 +239,7 @@ function select(id: string): void {
   renderFloor();
   const ws = state.workspaces.find((w) => w.owner === id);
   if (ws) diff.setWorkspaces(state.workspaces, ws.id);
-  if (state.tab === "mail") void renderMail(byId("mail"), state.agents.filter((a) => a.kind !== "worker"), id, toast);
+  if (state.tab === "mail") void renderMail(byId("mail"), standing(), id, toast);
   if (state.tab !== "terminal" && state.tab !== "mail") showTab("terminal");
 }
 
@@ -230,21 +247,62 @@ function renderSelection(): void {
   const a = selectedAgent();
   const session = a?.session ?? null;
   const liveSession = session && session.state !== "exited" ? session : null;
-  byId("term-title").textContent = a
-    ? `${a.name}, ${a.role}${liveSession ? ` on ${liveSession.engineId}, ${STATE_TEXT[liveSession.state]}` : ", not running"}`
-    : "Select an agent to see its terminal";
-  byId<HTMLButtonElement>("term-start").hidden = !a || liveSession !== null;
+  const visitor = a?.kind === "visitor";
+  byId("term-title").textContent = !a
+    ? "Select an agent to see its terminal"
+    : visitor
+      ? `${a.name}, ${liveSession ? STATE_TEXT[liveSession.state] : `ended${session?.message ? ` (${session.message})` : ""}`}`
+      : `${a.name}, ${a.role}${liveSession ? ` on ${liveSession.engineId}, ${STATE_TEXT[liveSession.state]}` : ", not running"}`;
+  // A visitor that ended starts again from the "Elsewhere" list, where its conversation reappears.
+  const startable = a !== undefined && !visitor && liveSession === null;
+  byId<HTMLButtonElement>("term-start").hidden = !startable;
+  if (startable) showStartEngine(a);
+  else byId("start-engine").hidden = true;
+  byId("term-remove").hidden = !visitor || liveSession !== null;
+  byId("term-stop").textContent = liveSession?.attached ? "Disconnect" : "Stop";
   byId<HTMLButtonElement>("term-interrupt").disabled = !liveSession;
   byId<HTMLButtonElement>("term-stop").disabled = !liveSession;
   byId<HTMLInputElement>("prompt-input").disabled = !liveSession;
   byId<HTMLButtonElement>("prompt-send").disabled = !liveSession;
-  terminal.show(liveSession);
+  // An ended visitor keeps its last screen: that is where its CLI says why it stopped.
+  terminal.show(visitor ? session : liveSession);
+}
+
+// ------------------------------------------------------------------ engines
+
+/** Options for the installed agent CLIs; an engine that is configured but not installed stays visible, marked so. */
+function engineOptions(configured: string | null): HTMLOptionElement[] {
+  return state.engines
+    .filter((e) => e.installed || e.id === configured)
+    .map((e) => h("option", { value: e.id }, e.installed ? e.name : `${e.name} (not installed)`));
+}
+
+/** Agent the Start picker was filled for, so that a refresh does not undo the user's choice. */
+let startEngineFor = "";
+function showStartEngine(a: AgentView): void {
+  const select = byId<HTMLSelectElement>("start-engine");
+  select.hidden = state.engines.length === 0;
+  const key = `${a.id}:${a.engine}:${state.engines.length}`;
+  if (key === startEngineFor) return;
+  startEngineFor = key;
+  replace(select, ...engineOptions(a.engine));
+  select.value = a.engine;
+}
+
+async function loadEngines(): Promise<void> {
+  try {
+    state.engines = await api<EngineStatus[]>("GET", "/api/engines");
+    renderSelection();
+  } catch (err) {
+    toast(`Could not list agent CLIs: ${(err as Error).message}`, true);
+  }
 }
 
 byId("term-start").addEventListener("click", () => {
   const a = selectedAgent();
   if (!a) return;
-  void api("POST", `/api/agents/${encodeURIComponent(a.id)}/start`, {})
+  const engine = byId<HTMLSelectElement>("start-engine").value;
+  void api("POST", `/api/agents/${encodeURIComponent(a.id)}/start`, engine && engine !== a.engine ? { engine } : {})
     .then(() => {
       toast(`${a.name} is starting`);
       return refresh();
@@ -260,7 +318,17 @@ function sessionAction(action: "interrupt" | "stop", done: string): void {
     .catch((err: Error) => toast(err.message, true));
 }
 byId("term-interrupt").addEventListener("click", () => sessionAction("interrupt", "Interrupt sent"));
-byId("term-stop").addEventListener("click", () => sessionAction("stop", "Agent stopped"));
+byId("term-stop").addEventListener("click", () => sessionAction("stop", selectedAgent()?.session?.attached ? "Disconnected; it keeps running in Auto-Harness" : "Agent stopped"));
+byId("term-remove").addEventListener("click", () => {
+  const a = selectedAgent();
+  if (!a) return;
+  void api("DELETE", `/api/agents/${encodeURIComponent(a.id)}`)
+    .then(() => {
+      void elsewhere.load();
+      return refresh();
+    })
+    .catch((err: Error) => toast(err.message, true));
+});
 
 byId<HTMLFormElement>("prompt-form").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -309,6 +377,16 @@ function onGateAnswered(error?: string): void {
 }
 byId("open-gates").addEventListener("click", openGates);
 
+const notifier = new Notifier({
+  nameOf,
+  toast,
+  open: (what) => {
+    if (what === "gates") return openGates();
+    select(what.agentId);
+    showTab("terminal");
+  },
+});
+
 for (const dlg of document.querySelectorAll<HTMLDialogElement>("dialog")) {
   dlg.querySelector("[data-close]")?.addEventListener("click", () => dlg.close());
 }
@@ -316,17 +394,68 @@ for (const dlg of document.querySelectorAll<HTMLDialogElement>("dialog")) {
 // ------------------------------------------------------------------ new task
 
 const taskDialog = byId<HTMLDialogElement>("task-dialog");
+
+/** Enables the engine picker only where the choice takes effect, and says why when it does not. */
+function updateTaskEngine(): void {
+  const select = byId<HTMLSelectElement>("t-engine");
+  const assignee = state.agents.find((a) => a.id === byId<HTMLSelectElement>("t-assignee").value);
+  const running = assignee?.session && assignee.session.state !== "exited" ? assignee.session : null;
+  const managed = !assignee && state.mode === "difflin";
+  select.disabled = managed || running !== null;
+  if (assignee) select.value = running?.engineId ?? assignee.engine;
+  byId("t-engine-hint").textContent = managed
+    ? "The manager picks a teammate, who runs with their own agent CLI."
+    : running
+      ? `${assignee!.name} is already running.`
+      : "Used when you create and start the task now.";
+}
+byId("t-assignee").addEventListener("change", updateTaskEngine);
+
 byId("new-task").addEventListener("click", () => {
   const assignee = byId<HTMLSelectElement>("t-assignee");
   const auto = state.mode === "orca" ? "A new worker (own worktree)" : "The manager decides";
   replace(
     assignee,
     h("option", { value: "" }, auto),
-    ...state.agents.filter((a) => a.kind !== "worker").map((a) => h("option", { value: a.id }, `${a.name} (${a.role})`)),
+    ...standing().map((a) => h("option", { value: a.id }, `${a.name} (${a.role})`)),
   );
+  replace(byId("t-engine"), h("option", { value: "" }, "Project default"), ...engineOptions(null));
   byId<HTMLFormElement>("task-form").reset();
+  byId("t-issue-hint").textContent = "Copies the issue's title and text below, using your gh login.";
+  updateTaskEngine();
   taskDialog.showModal();
   byId("t-title").focus();
+});
+
+/** Fills the new task from a GitHub issue; the person can still edit both fields before creating it. */
+async function fillFromIssue(): Promise<void> {
+  const input = byId<HTMLInputElement>("t-issue");
+  const ref = input.value.trim().replace(/^#/, "");
+  if (!/^[1-9]\d{0,8}$/.test(ref)) {
+    toast("Type the issue number, for example 42", true);
+    input.focus();
+    return;
+  }
+  const btn = byId<HTMLButtonElement>("t-issue-fill");
+  btn.disabled = true;
+  try {
+    const issue = await api<Issue>("GET", `/api/github/issues/${ref}`);
+    byId<HTMLInputElement>("t-title").value = `#${issue.number} ${issue.title}`.slice(0, 200);
+    byId<HTMLTextAreaElement>("t-body").value = `${issue.body}\n\nFrom ${issue.url}`.trim().slice(0, 20000);
+    byId("t-issue-hint").textContent = `Filled from issue #${issue.number}. Edit anything before you create the task.`;
+  } catch (err) {
+    toast((err as Error).message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+byId("t-issue-fill").addEventListener("click", () => void fillFromIssue());
+byId("t-issue").addEventListener("keydown", (e) => {
+  // Enter here means "fill in", not "create the task" (the form's default button).
+  if (e.key === "Enter") {
+    e.preventDefault();
+    void fillFromIssue();
+  }
 });
 
 byId<HTMLFormElement>("task-form").addEventListener("submit", (e) => {
@@ -348,7 +477,8 @@ byId<HTMLFormElement>("task-form").addEventListener("submit", (e) => {
   void (async () => {
     try {
       const task = await api<Task>("POST", "/api/tasks", body);
-      if (dispatch) await api("POST", `/api/tasks/${task.id}/dispatch`, {});
+      const engine = byId<HTMLSelectElement>("t-engine");
+      if (dispatch) await api("POST", `/api/tasks/${task.id}/dispatch`, engine.value && !engine.disabled ? { engine: engine.value } : {});
       taskDialog.close();
       toast(dispatch ? `Task ${task.id} started` : `Task ${task.id} created`);
       await refresh();
@@ -430,11 +560,14 @@ function onServerMessage(m: ServerMessage): void {
 
 function onEvent(e: OdEvent): void {
   addActivity(byId("activity"), [e]);
+  notifier.onEvent(e);
   if (e.type === "gate.created") {
     const g = e.gate as Gate;
     toast(`${g.from} needs you: ${g.title}`);
   }
   if (/^(session|task|gate|message|workspace|config|inbox)\./.test(e.type)) scheduleRefresh();
+  // A session that started or ended here leaves or rejoins the list of sessions elsewhere.
+  if (e.type === "session.started" || e.type === "session.exited") void elsewhere.load();
 }
 
 // ------------------------------------------------------------------ boot
@@ -458,6 +591,8 @@ byId("theme-toggle").addEventListener("click", () => {
 applyLens(state.mode);
 void (async () => {
   await refresh();
+  void loadEngines();
+  void elsewhere.load();
   try {
     addActivity(byId("activity"), await api<OdEvent[]>("GET", "/api/events?limit=100"));
   } catch (err) {

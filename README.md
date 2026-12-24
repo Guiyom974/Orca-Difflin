@@ -2,8 +2,9 @@
 
 **Run your coding agents as a team. Watch them like an engineer, or manage them like an office.**
 
-Orca Difflin is a local AgentOS for the agent CLIs you already use: Claude Code, Codex, Gemini CLI, OpenCode, Aider, or
-any command you add. One daemon, one config file, and two ways to see the same team.
+Orca Difflin is a local AgentOS for the agent CLIs you already use: Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode,
+Kilo Code, Qwen Code, Aider and a dozen more, or any command you add. It can also pick up the sessions you already have
+open in VS Code or a terminal. One daemon, one config file, and two ways to see the same team.
 
 <p align="center">
   <img src="docs/images/office-floor.gif" width="640" alt="Animated pixel office: agents walk from their desks to the bookshelf, the terminal rack and the web window as they use tools">
@@ -59,6 +60,9 @@ od serve --open       # starts the daemon and opens the UI
 
 Then press **New task**, describe the work, add a check such as `npm test`, and choose **Create and start**.
 
+**On Windows** you can skip the commands: double-click `launcher.bat`, or drop a project folder on it. It installs and
+builds when needed, remembers your last project, and opens the UI. Press Ctrl+C in its window to stop.
+
 > **If `od` prints help about octal dumps:** macOS, Linux and Git Bash ship an older Unix tool with the same name. Use
 > `alias od='node /path/to/Orca-Difflin/dist/src/cli/od.js'`.
 
@@ -73,6 +77,10 @@ Then press **New task**, describe the work, add a check such as `npm test`, and 
 | **Loop guard** | Five identical tool calls in ten minutes raise one alert, not fifty. |
 | **Secret redaction** | API keys, private keys and card numbers are masked before anything is written to mail, memory or logs. |
 | **One set of permissions** | `supervised`, `auto-edits`, `auto`, `full` and `plan` are translated to each CLI's own flags. |
+| **Ship from the diff** | Commit, merge into your branch, or open a pull request from the Changes tab. A conflicting merge is aborted and changes nothing. |
+| **Tasks from issues** | Type a GitHub issue number in New task and the title and description are filled in. |
+| **Sessions already open** | Agent sessions running in VS Code extensions or terminals show up under "Elsewhere on this PC", ready to continue here. |
+| **Needs-you alerts** | Optional browser notifications when an agent asks something or gets stuck while the tab is in the background. |
 | **A full CLI** | Everything in the UI that agents need is also an `od` command, and agents use the same one. |
 
 <p>
@@ -94,19 +102,22 @@ flowchart LR
 ```
 
 The code is TypeScript on Node 22 with four runtime dependencies: `node-pty`, `ws`, `@xterm/xterm` and
-`@xterm/addon-fit`. The UI uses no framework, and all the art is drawn in code.
+`@xterm/addon-fit`, plus `koffi` as an optional one that makes the Windows process scan about 50 times faster. The UI
+uses no framework, and all the art is drawn in code.
 
 ## Status
 
 This is **v0.1**, an early release. What has been tested, and what hasn't:
 
-- 64 automated tests pass on Windows 11 with Node 22, including real terminals, real git worktrees and the HTTP API.
+- 115 automated tests pass on Windows 11 with Node 22, including real terminals, real git worktrees, merges and pushes
+  to a local remote, and the HTTP API.
 - The screenshots show the real app driven by a scripted stand-in agent. Long sessions with the actual Claude Code, Codex
   or Gemini CLIs have not been tested end to end yet. Reports are very welcome.
+- Pull requests and issue import were tested against a stand-in for the GitHub CLI, not against GitHub itself.
 - macOS and Linux are supported by design but have not been run yet.
 
-Planned next: commit and pull request flow, an MCP server, cost tracking, scheduled triggers and issue import. The full
-plan is in the [product requirements](docs/prd.md).
+Planned next: an MCP server, setup scripts and ports per workspace, an in-app browser preview, cost tracking and
+scheduled triggers. The full plan is in the [product requirements](docs/prd.md).
 
 ## Security in one minute
 
@@ -119,7 +130,7 @@ giving an agent your account. The [reference](docs/reference.md#security-model) 
 
 ## Documentation
 
-- [Reference](docs/reference.md): configuration, agent protocol, security model, known issues
+- [Reference](docs/reference.md): everyday use, configuration, agent protocol, security model, performance, known issues
 - [Product requirements](docs/prd.md): the idea, the features and the roadmap
 - [Research](docs/research.md): a comparison of ten open-source agent workspaces
 

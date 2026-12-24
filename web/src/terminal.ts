@@ -72,13 +72,13 @@ export class TerminalView {
     return this.sessionId;
   }
 
-  /** Shows `session` (or clears the panel). Re-attaching the same live session is a no-op. */
+  /** Shows `session` (or clears the panel). An exited one is read-only. Re-attaching the same session is a no-op. */
   show(session: SessionInfo | null): void {
-    const id = session && session.state !== "exited" ? session.id : null;
+    const id = session?.id ?? null;
+    this.term.options.disableStdin = session === null || session.state === "exited";
     if (id === this.sessionId) return;
     this.sessionId = id;
     this.term.reset();
-    this.term.options.disableStdin = id === null;
     this.live.attach(id);
     this.refit();
   }

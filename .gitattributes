@@ -1,0 +1,6 @@
+# cmd.exe misreads labels and goto targets in batch files saved with LF endings, so Windows scripts keep CRLF.
+* text=auto
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.gif binary

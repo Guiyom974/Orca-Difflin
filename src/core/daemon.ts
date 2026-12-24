@@ -10,23 +10,39 @@
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { attachAutoHarness } from "./auto-harness.js";
 import { installClaudeHooks } from "./claude-hooks.js";
 import { allAgents, effectiveConfig, findAgent, loadConfig, setMode, type AgentSpec, type Mode, type OdConfig, type PermissionMode, PERMISSION_MODES } from "./config.js";
-import { buildLaunch, detectEngines, getEngine } from "./engines.js";
+import { buildLaunch, detectEngines, getEngine, listEngines } from "./engines.js";
 import { EventBus, type OdEvent } from "./events.js";
+import { ExternalScanner, type ExternalScan, type OwnSessions, type ScanSources } from "./external.js";
 import { GateStore, type Gate } from "./gates.js";
+import { readIssue, realGitHub, type GitHubRunner, type Issue } from "./github.js";
+import { Shipper, type ShipStatus } from "./ship.js";
 import { Hive, formatMail, type Act } from "./hive.js";
 import { LoopDetector } from "./loop.js";
 import { SessionManager, type SessionInfo, type SessionState } from "./sessions.js";
 import { TaskStore, type Actor, type Task } from "./tasks.js";
-import { OdError, assertId, isRecord, readJsonStore, writeJsonAtomic, newToken } from "./util.js";
+import { OdError, assertId, isRecord, newId, readJsonStore, writeJsonAtomic, newToken } from "./util.js";
 import { runCriteria } from "./verify.js";
 import { WorkspaceStore, ensureExcluded } from "./workspaces.js";
 
 export type { Actor } from "./tasks.js";
+
+/** Set by Claude Code for its children: a daemon started from its terminal must not pass its own parent's on. */
+const PARENT_SESSION_ENV = new Set([
+  "CLAUDECODE",
+  "CLAUDE_PID",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_CODE_MESSAGING_SOCKET",
+  "CLAUDE_CODE_MESSAGING_TOKEN",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CODE_SSE_PORT",
+]);
 
 /** Absolute path of the compiled CLI (dist/src/cli/od.js). */
 export const CLI_PATH = fileURLToPath(new URL("../cli/od.js", import.meta.url));
@@ -42,9 +58,18 @@ interface WorkerSpec extends AgentSpec {
   taskId: string;
 }
 
+/**
+ * A session brought in from outside. It lives as long as its terminal: it has no hive mailbox, takes no tasks and is
+ * not saved, because it belongs to whatever folder it came from and not to this project's team.
+ */
+interface VisitorSpec extends AgentSpec {
+  /** `engine:ref` while this daemon writes to the original conversation; null for a copy. */
+  adopted: string | null;
+}
+
 /** Per-agent view used by both UI lenses. */
 export interface AgentView extends AgentSpec {
-  kind: "orchestrator" | "member" | "worker";
+  kind: "orchestrator" | "member" | "worker" | "visitor";
   session: SessionInfo | null;
   unread: number;
   taskId: string | null;
@@ -60,6 +85,16 @@ export interface StartOptions {
   workspaceId?: string;
 }
 
+/** Options for {@link Daemon.open}, used by tests. */
+export interface DaemonOptions {
+  /** Silence before a session counts as idle. */
+  quietMs?: number;
+  /** Replaces the OS process list and the CLIs' session stores. */
+  scanSources?: ScanSources;
+  /** Replaces the GitHub CLI (tests must never reach github.com). */
+  github?: GitHubRunner;
+}
+
 export class Daemon {
   readonly bus: EventBus;
   readonly gates: GateStore;
@@ -71,20 +106,27 @@ export class Daemon {
   private cfg: OdConfig;
   private loop: LoopDetector;
   private workers: WorkerSpec[];
+  private readonly visitors = new Map<string, VisitorSpec>();
+  private readonly external: ExternalScanner;
+  private readonly github: GitHubRunner;
+  private readonly shipper: Shipper;
   private readonly recent: OdEvent[] = [];
   private readonly timers: NodeJS.Timeout[] = [];
 
   private constructor(
     readonly root: string,
     readonly dataDir: string,
-    opts: { quietMs?: number },
+    opts: DaemonOptions,
   ) {
     this.cfg = loadConfig(root);
+    this.external = new ExternalScanner(() => listEngines(this.cfg), () => this.ownSessions(), opts.scanSources);
     mkdirSync(dataDir, { recursive: true });
     this.bus = new EventBus(join(dataDir, "hive", "log.jsonl"), (err) => console.error("[od] listener error", err));
     this.gates = new GateStore(join(dataDir, "gates.json"), this.bus);
     this.hive = new Hive(dataDir, this.bus, this.gates, this.cfg.guards.maxHops);
     this.workspaces = new WorkspaceStore(root, dataDir, this.bus);
+    this.github = opts.github ?? realGitHub();
+    this.shipper = new Shipper(root, this.workspaces, this.github);
     this.sessions = new SessionManager(this.bus, opts.quietMs ?? 2500);
     this.loop = new LoopDetector(this.cfg.guards.loop.repeats, this.cfg.guards.loop.windowMin);
     this.workers = readJsonStore<WorkerSpec[]>(join(dataDir, "workers.json"), []);
@@ -109,9 +151,9 @@ export class Daemon {
   /**
    * Opens the daemon for a project (does not start the HTTP server).
    * @param root Project root containing orca-difflin.json.
-   * @param opts quietMs: silence before a session counts as idle (tests use a small value).
+   * @param opts Test hooks; the defaults suit real use.
    */
-  static async open(root: string, opts: { quietMs?: number } = {}): Promise<Daemon> {
+  static async open(root: string, opts: DaemonOptions = {}): Promise<Daemon> {
     const d = new Daemon(root, join(root, ".orca-difflin"), opts);
     await ensureExcluded(root);
     return d;
@@ -177,9 +219,9 @@ export class Daemon {
 
   // ---------------------------------------------------------------- roster
 
-  /** Finds an agent spec among config agents, the orchestrator and workers. */
+  /** Finds an agent spec among config agents, the orchestrator, workers and brought-in sessions. */
   spec(agentId: string): AgentSpec | undefined {
-    return findAgent(this.cfg, agentId) ?? this.workers.find((w) => w.id === agentId);
+    return findAgent(this.cfg, agentId) ?? this.workers.find((w) => w.id === agentId) ?? this.visitors.get(agentId);
   }
 
   /** Every agent with its live session and unread mail count. */
@@ -194,7 +236,13 @@ export class Daemon {
     return [
       ...allAgents(this.cfg).map((a) => view(a, a.id === this.cfg.orchestrator.id ? "orchestrator" : "member", null)),
       ...this.workers.map((w) => view(w, "worker", w.taskId)),
+      // An ended visitor keeps its last terminal on show: that is where "session not found" and the like appear.
+      ...[...this.visitors.values()].map(({ adopted: _adopted, ...v }) => ({ ...view(v, "visitor", null), session: this.lastSession(v.id) })),
     ];
+  }
+
+  private lastSession(agentId: string): SessionInfo | null {
+    return this.sessions.list().find((s) => s.agentId === agentId) ?? null;
   }
 
   /** Summary for `od status` and the UI header. */
@@ -220,6 +268,88 @@ export class Daemon {
     return detectEngines(this.cfg);
   }
 
+  // ---------------------------------------------------------------- sessions from outside
+
+  private ownSessions(): OwnSessions {
+    const live = this.sessions.list().filter((s) => s.state !== "exited");
+    const running = new Set(live.map((s) => s.agentId));
+    return {
+      pids: new Set([process.pid, ...live.map((s) => s.pid).filter((pid) => pid > 0)]),
+      adopted: new Set([...this.visitors.values()].flatMap((v) => (v.adopted && running.has(v.id) ? [v.adopted] : []))),
+      live: live.filter((s) => !s.attached).map((s) => ({ engineId: s.engineId, cwd: s.cwd, startedAt: Date.parse(s.startedAt) })),
+    };
+  }
+
+  /** Agent sessions started outside Orca Difflin: editor extensions, terminals, Auto-Harness. */
+  externalSessions(): Promise<ExternalScan> {
+    return this.external.list();
+  }
+
+  /**
+   * Brings an outside session onto the roster: attaches to it, resumes it, or continues a copy (see AdoptAction).
+   * The program, conversation and folder come from our own scan, never from the caller, so this cannot be used to
+   * run arbitrary commands. Nothing is written into that folder (no Claude hooks): it is not this project's.
+   * @param externalId Id from {@link externalSessions}.
+   * @param opts Permission mode (default `supervised`: the folder is outside this project's policy) and model.
+   */
+  async adopt(externalId: string, opts: { permissions?: PermissionMode; model?: string } = {}): Promise<SessionInfo> {
+    if (opts.permissions && !PERMISSION_MODES.includes(opts.permissions)) throw new OdError(400, "unknown permission mode");
+    const target = await this.external.find(assertId(externalId, "session id"));
+    if (!target) throw new OdError(404, "that session is no longer there; refresh the list");
+    const { session: s, ref, autoHarnessPort } = target;
+    if (!s.action) throw new OdError(409, s.reason ?? "that session cannot be continued here");
+    const permissions = opts.permissions ?? "supervised";
+    const key = autoHarnessPort === null ? `${s.engineId}:${ref}` : `auto-harness:${ref}`;
+    const launch = autoHarnessPort === null ? buildLaunch(this.cfg, s.engineId, { permissions, model: opts.model, resume: { ref, fork: s.action === "copy" } }) : null;
+    const attach = autoHarnessPort === null ? undefined : await attachAutoHarness(autoHarnessPort, ref);
+    // Checked after the last await: two quick requests may both have seen the session as available.
+    if (this.ownSessions().adopted.has(key)) {
+      attach?.kill();
+      throw new OdError(409, "that session is already here");
+    }
+    const folder = s.cwd ?? this.root;
+    const visitor: VisitorSpec = {
+      id: newId("v"),
+      name: s.title ?? `${s.engineName} in ${basename(folder)}`,
+      role: `${s.engineName}, ${basename(folder)}`,
+      engine: s.engineId,
+      adopted: s.action === "copy" ? null : key,
+    };
+    const { session } = this.sessions.spawn({
+      agentId: visitor.id,
+      engineId: s.engineId,
+      // Not a registered workspace: agents may read workspace diffs, and this folder is none of their business.
+      workspaceId: visitor.id,
+      taskId: null,
+      cwd: folder,
+      file: launch?.file ?? "",
+      args: launch?.args ?? [],
+      display: launch ? `${launch.display}  [${permissions}]` : `${s.engineName} in Auto-Harness`,
+      env: this.sessionEnv(),
+      hooks: false,
+      attach,
+    });
+    this.visitors.set(visitor.id, visitor);
+    // Again after session.started: only now does the scan know that this conversation is taken.
+    this.external.invalidate();
+    return session;
+  }
+
+  /** True for a brought-in session, which other agents must not see: its title and folder belong to other work. */
+  isVisitor(agentId: string): boolean {
+    return this.visitors.has(agentId);
+  }
+
+  /** Takes an ended visitor off the roster. */
+  removeVisitor(agentId: string): void {
+    if (!this.visitors.has(assertId(agentId, "agent id"))) throw new OdError(404, "only sessions brought in from outside can be removed");
+    if (this.sessions.byAgent(agentId)) throw new OdError(409, "stop it first");
+    // Its ended sessions go first: once it is off the list, nothing marks them as hidden from agents.
+    this.sessions.forget(agentId);
+    this.visitors.delete(agentId);
+    this.external.invalidate();
+  }
+
   // ---------------------------------------------------------------- sessions
 
   /**
@@ -231,7 +361,7 @@ export class Daemon {
    */
   async startAgent(agentId: string, opts: StartOptions, actor: Actor): Promise<SessionInfo> {
     const spec = this.spec(assertId(agentId, "agent id"));
-    if (!spec) throw new OdError(404, "agent not found");
+    if (!spec || (actor.kind === "agent" && actor.id !== agentId && this.isVisitor(agentId))) throw new OdError(404, "agent not found");
     if (actor.kind === "agent" && (opts.engine || opts.model || opts.permissions)) throw new OdError(403, "agents cannot choose engines, models or permissions");
     if (actor.kind === "agent" && opts.prompt) {
       // An agent never types straight into a teammate's terminal: its words travel as hive mail, which is
@@ -244,6 +374,7 @@ export class Daemon {
       if (opts.prompt) this.sessions.deliver(existing.id, opts.prompt);
       return existing;
     }
+    if (this.visitors.has(spec.id)) throw new OdError(409, "this session has ended; bring it in again from the list of sessions outside Orca Difflin");
     const eff = this.effective();
     if (opts.permissions && !PERMISSION_MODES.includes(opts.permissions)) throw new OdError(400, "unknown permission mode");
     const permissions = opts.permissions ?? spec.permissions ?? eff.permissions.default;
@@ -273,7 +404,7 @@ export class Daemon {
 
   private sessionEnv(): Record<string, string> {
     const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+    for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !PARENT_SESSION_ENV.has(k)) env[k] = v;
     const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
     const sep = process.platform === "win32" ? ";" : ":";
     env[pathKey] = `${join(this.dataDir, "bin")}${sep}${env[pathKey] ?? ""}`;
@@ -393,13 +524,14 @@ export class Daemon {
     if (task.status !== "todo" && task.status !== "blocked") throw new OdError(409, `task is ${task.status}`);
     if (task.deps.some((d) => this.tasks.get(d).status !== "done")) throw new OdError(409, "dependencies are not done yet");
     if (actor.kind === "agent" && opts.engine) throw new OdError(403, "agents cannot choose engines");
+    if (task.assignee && this.visitors.has(task.assignee)) throw new OdError(409, "sessions brought in from outside take prompts, not tasks");
     if (task.status === "blocked") this.tasks.reopen(task.id);
     const eff = this.effective();
 
     if (task.assignee && findAgent(this.cfg, task.assignee)) {
       const agentId = task.assignee;
       this.hive.send({ from: actor.kind === "human" ? "human" : actor.id, to: agentId, act: "request", subject: `Task ${task.id}: ${task.title}`, body: this.brief(task, agentId) });
-      const s = await this.startAgent(agentId, { taskId: task.id }, { kind: "human" });
+      const s = await this.startAgent(agentId, { taskId: task.id, engine: opts.engine }, { kind: "human" });
       // Criteria must run where the member actually works: its session's workspace (a worktree in Orca mode).
       this.tasks.update(task.id, { status: "doing", workspaceId: this.workspaces.find(s.workspaceId) ? s.workspaceId : null }, { kind: "human" });
       this.flushMail(agentId);
@@ -451,6 +583,50 @@ export class Daemon {
     return { delivered: true, agentId: ws.owner };
   }
 
+  // ---------------------------------------------------------------- shipping (human only, enforced by the server)
+
+  /** Which ship actions a workspace allows now, with reasons. */
+  shipStatus(workspaceId: string): Promise<ShipStatus> {
+    return this.shipper.status(workspaceId);
+  }
+
+  /** Commits everything in a workspace. */
+  commitWorkspace(workspaceId: string, message: string): Promise<{ commit: string }> {
+    return this.shipper.commit(workspaceId, message);
+  }
+
+  /** Merges a worker's branch into the project's current branch and tells the worker. */
+  async mergeWorkspace(workspaceId: string): Promise<{ into: string; commit: string }> {
+    const ws = this.workspaces.get(workspaceId);
+    const res = await this.shipper.merge(workspaceId, this.taskTitle(ws.taskId));
+    if (ws.owner) {
+      this.hive.send({ from: "human", to: ws.owner, act: "inform", subject: `Merged into ${res.into}`, body: `Your branch ${ws.branch} was merged into ${res.into}. The Changes tab now shows only work after this point.` });
+      this.flushMail(ws.owner);
+    }
+    return res;
+  }
+
+  /** Pushes a worker's branch and opens a pull request (title defaults to the task title). */
+  openPullRequest(workspaceId: string, pr: { title?: string; body?: string }): Promise<{ url: string; existed: boolean }> {
+    const ws = this.workspaces.get(workspaceId);
+    return this.shipper.pullRequest(workspaceId, { title: pr.title ?? this.taskTitle(ws.taskId), body: pr.body });
+  }
+
+  /** A GitHub issue of this project, to start a task from it. */
+  issue(ref: string): Promise<Issue> {
+    return readIssue(this.github, this.root, ref);
+  }
+
+  private taskTitle(taskId: string | null): string | undefined {
+    if (!taskId) return undefined;
+    try {
+      return this.tasks.get(taskId).title;
+    } catch {
+      // The task was deleted; the commits still describe the work.
+      return undefined;
+    }
+  }
+
   // ---------------------------------------------------------------- gates
 
   /** An agent asks the human a question (becomes a gate; the answer comes back as mail). */
@@ -481,6 +657,8 @@ export class Daemon {
       this.recent.push(e);
       if (this.recent.length > 500) this.recent.splice(0, this.recent.length - 500);
     }
+    // What runs here decides what counts as elsewhere. The UI reloads that list on these same events.
+    if (e.type === "session.started" || e.type === "session.exited") this.external.invalidate();
     if (e.type === "gate.answered") this.safely(() => this.onGateAnswered(e.gate as Gate));
     if (e.type === "message.delivered") for (const r of e.recipients as string[]) this.safely(() => this.flushMail(r));
     if (e.type === "session.state" && (e.session as SessionInfo).state === "idle") this.safely(() => this.flushMail((e.session as SessionInfo).agentId));

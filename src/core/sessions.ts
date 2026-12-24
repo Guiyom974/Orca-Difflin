@@ -31,6 +31,8 @@ export interface SessionInfo {
   message: string | null;
   tool: string | null;
   hooks: boolean;
+  /** A shared view of a terminal another program owns: stopping it detaches, and the CLI keeps running there. */
+  attached: boolean;
   pid: number;
   startedAt: string;
   updatedAt: string;
@@ -40,9 +42,11 @@ export interface SessionInfo {
 interface Session extends SessionInfo {
   token: string;
   pty: PtyProcess;
-  scrollback: string;
+  scrollback: ScrollbackBuffer;
   /** Output since the last keystroke we sent: prompt detection must not see questions already answered. */
   sinceInput: string;
+  /** Output arrived while working and the prompt check was left to the next tick (see `spawn`). */
+  checkPending: boolean;
   lastOutputAt: number;
   driven: boolean;
   seqBySource: Map<string, number>;
@@ -66,6 +70,8 @@ export interface SpawnOptions {
   initialPrompt?: string;
   cols?: number;
   rows?: number;
+  /** An already connected terminal to use instead of starting `file`. */
+  attach?: PtyProcess;
 }
 
 const SCROLLBACK_MAX = 512 * 1024;
@@ -83,6 +89,59 @@ const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(\u0007|\u001b
 /** Strips ANSI escape sequences. */
 export function stripAnsi(text: string): string {
   return text.replace(ANSI, "");
+}
+
+/** Above this many chunks the buffer joins them into one string, so a stream of one-byte writes stays cheap to read. */
+const MAX_PARTS = 8192;
+
+/**
+ * Bounded text buffer that keeps the newest `max` characters of a stream.
+ *
+ * Appending is O(chunk): chunks are kept in a list and the oldest ones are dropped whole. The previous
+ * `(buffer + chunk).slice(-max)` copied the full 512 KiB on every chunk, which capped a session at about 12 MB/s
+ * with 4 KiB chunks and 1 MB/s with 256 B chunks (measured), enough for a fast build log to stall the daemon.
+ */
+export class ScrollbackBuffer {
+  private parts: string[] = [];
+  /** Index of the oldest live chunk; dropped chunks are blanked and the array is compacted now and then. */
+  private head = 0;
+  private length = 0;
+
+  /** @param max Characters to keep (at least 1). */
+  constructor(private readonly max: number) {}
+
+  /** Characters currently held (between `max` and `max` plus one chunk once the buffer has filled). */
+  get size(): number {
+    return this.length;
+  }
+
+  /** Appends a chunk of output. */
+  append(chunk: string): void {
+    if (chunk.length === 0) return;
+    const data = chunk.length > this.max ? chunk.slice(-this.max) : chunk;
+    this.parts.push(data);
+    this.length += data.length;
+    while (this.length - this.parts[this.head]!.length >= this.max) {
+      this.length -= this.parts[this.head]!.length;
+      this.parts[this.head++] = "";
+    }
+    if (this.head > 1024 && this.head * 2 > this.parts.length) {
+      this.parts = this.parts.slice(this.head);
+      this.head = 0;
+    }
+    if (this.parts.length - this.head > MAX_PARTS) {
+      const all = this.text();
+      this.parts = [all];
+      this.head = 0;
+      this.length = all.length;
+    }
+  }
+
+  /** The newest `max` characters, oldest first. */
+  text(): string {
+    const all = this.parts.slice(this.head).join("");
+    return all.length > this.max ? all.slice(-this.max) : all;
+  }
 }
 
 /** Owns every running session. */
@@ -120,7 +179,7 @@ export class SessionManager {
   }
 
   private view(s: Session): SessionInfo {
-    const { token: _t, pty: _p, scrollback: _s, sinceInput: _i, lastOutputAt: _l, driven: _d, seqBySource: _q, queue: _u, awaitingAck: _a, ...info } = s;
+    const { token: _t, pty: _p, scrollback: _s, sinceInput: _i, checkPending: _c, lastOutputAt: _l, driven: _d, seqBySource: _q, queue: _u, awaitingAck: _a, ...info } = s;
     return { ...info };
   }
 
@@ -155,7 +214,7 @@ export class SessionManager {
 
   /** Scrollback for a reattaching client. */
   scrollback(id: string): string {
-    return this.must(id).scrollback;
+    return this.must(id).scrollback.text();
   }
 
   /**
@@ -169,7 +228,7 @@ export class SessionManager {
     const id = newId("s");
     const token = newToken();
     const env = { ...opts.env, OD_SESSION_ID: id, OD_TOKEN: token, OD_AGENT_ID: opts.agentId };
-    const pty = spawnPty(opts.file, opts.args, { cwd: opts.cwd, env, cols: opts.cols, rows: opts.rows });
+    const pty = opts.attach ?? spawnPty(opts.file, opts.args, { cwd: opts.cwd, env, cols: opts.cols, rows: opts.rows });
     const now = nowIso();
     const s: Session = {
       id,
@@ -184,14 +243,16 @@ export class SessionManager {
       message: null,
       tool: null,
       hooks: opts.hooks,
+      attached: opts.attach !== undefined,
       pid: pty.pid,
       startedAt: now,
       updatedAt: now,
       exitCode: null,
       token,
       pty,
-      scrollback: "",
+      scrollback: new ScrollbackBuffer(SCROLLBACK_MAX),
       sinceInput: "",
+      checkPending: false,
       lastOutputAt: 0,
       driven: false,
       seqBySource: new Map(),
@@ -200,13 +261,15 @@ export class SessionManager {
     };
     this.sessions.set(id, s);
     pty.onData((data) => {
-      s.scrollback = (s.scrollback + data).slice(-SCROLLBACK_MAX);
+      s.scrollback.append(data);
       s.sinceInput = (s.sinceInput + data).slice(-2000);
       s.lastOutputAt = Date.now();
       this.bus.emit("session.output", { id, data });
       if (!s.driven && s.state !== "exited") {
-        const tail = stripAnsi(s.sinceInput).slice(-400);
-        this.setState(s, BLOCKED_PATTERNS.test(tail) ? "blocked" : "working", "heuristic", null);
+        // A session that is already working stays working on more output; only a question can change that, and
+        // the 250 ms tick finds it. Checking every chunk cost 3.3 s of CPU per 64 MB of small writes (measured).
+        if (s.state === "working") s.checkPending = true;
+        else this.checkPrompt(s);
       }
     });
     pty.onExit((code) => {
@@ -218,10 +281,22 @@ export class SessionManager {
     return { session: this.view(s), token };
   }
 
+  /** Heuristic state from the visible tail of the output since the last keystroke: a question means blocked. */
+  private checkPrompt(s: Session): void {
+    s.checkPending = false;
+    const tail = stripAnsi(s.sinceInput).slice(-400);
+    this.setState(s, BLOCKED_PATTERNS.test(tail) ? "blocked" : "working", "heuristic", null);
+  }
+
   /** Drops the oldest exited sessions beyond {@link KEEP_EXITED} (each holds up to 512 KiB of scrollback). */
   private pruneExited(): void {
     const exited = [...this.sessions.values()].filter((s) => s.state === "exited");
     for (const s of exited.slice(0, Math.max(0, exited.length - KEEP_EXITED))) this.sessions.delete(s.id);
+  }
+
+  /** Drops an agent's exited sessions and their scrollback. */
+  forget(agentId: string): void {
+    for (const s of [...this.sessions.values()]) if (s.agentId === agentId && s.state === "exited") this.sessions.delete(s.id);
   }
 
   private setState(s: Session, state: SessionState, source: SessionInfo["stateSource"], message: string | null): void {
@@ -239,7 +314,8 @@ export class SessionManager {
     const now = Date.now();
     for (const s of this.sessions.values()) {
       if (s.state === "exited") continue;
-      const quiet = s.lastOutputAt > 0 && now - s.lastOutputAt >= this.quietMs;
+      if (s.checkPending && !s.driven && s.state === "working") this.checkPrompt(s);
+      const quiet =s.lastOutputAt > 0 && now - s.lastOutputAt >= this.quietMs;
       if (!s.driven && quiet && s.state !== "blocked" && s.state !== "idle") this.setState(s, "idle", "heuristic", null);
       if (s.awaitingAck > 0 && now - s.awaitingAck > ACK_TIMEOUT_MS) s.awaitingAck = 0;
       // Hook-driven sessions follow the engine's own state, one prompt at a time; silence means nothing there.

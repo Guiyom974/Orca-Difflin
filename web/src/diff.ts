@@ -20,8 +20,14 @@ export class DiffView {
   private notes = new Map<string, Note>();
   private workspaces: Workspace[] = [];
 
-  /** @param toast Shows a status or error message to the user. */
-  constructor(private readonly toast: (msg: string, error?: boolean) => void) {
+  /**
+   * @param toast Shows a status or error message to the user.
+   * @param onLoad Called with the workspace being shown (null for none), e.g. to load its ship state.
+   */
+  constructor(
+    private readonly toast: (msg: string, error?: boolean) => void,
+    private readonly onLoad: (workspaceId: string | null) => void = () => undefined,
+  ) {
     this.select.addEventListener("change", () => void this.load());
     this.sendBtn.addEventListener("click", () => void this.send());
   }
@@ -43,6 +49,7 @@ export class DiffView {
     const id = this.select.value;
     this.notes.clear();
     this.updateCount();
+    this.onLoad(id || null);
     if (!id) {
       replace(this.host, h("p.empty", {}, "Start an agent and its workspace appears here with everything it changed."));
       return;
